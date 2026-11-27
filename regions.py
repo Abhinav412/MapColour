@@ -1,4 +1,5 @@
 import streamlit as st
+import country_catalog
 
 REGION_MAPPING = {
     # EUROPE (European countries)
@@ -302,10 +303,24 @@ REGION_LIST = [
 ]
 
 def get_region(country_name):
-    return REGION_MAPPING.get(country_name, "Untracked")
+    country_id = country_catalog.resolve_country(country_name)
+    return get_region_by_id().get(country_id, "Untracked")
+
+@st.cache_data
+def get_region_by_id():
+    result = {}
+    for name, region in REGION_MAPPING.items():
+        country_id = country_catalog.resolve_country(name)
+        if country_id and (country_id not in result or result[country_id] == "Untracked"):
+            result[country_id] = region
+    # The source mapping repeats Macao as Untracked after listing it in Far East.
+    result["MAC"] = "Far East"
+    return result
 
 def get_countries_by_region(region):
-    return [country for country, reg in REGION_MAPPING.items() if reg == region]
+    assignments = get_region_by_id()
+    return [country_id for country_id in country_catalog.get_catalog()[0]
+            if assignments.get(country_id, "Untracked") == region]
 
 @st.cache_data(ttl=3600)
 def get_all_regions_with_counts(colors_key):

@@ -8,34 +8,64 @@ from dotenv import load_dotenv
 import plotly.express as px # type: ignore
 import utils
 import regions
+import country_catalog
 
 load_dotenv()
 
-@st.cache_data(ttl=3600)
-def load_countries_list():
-    df = utils.get_all_countries_from_csv()
-    return df['Countries'].tolist()
+@st.cache_data(ttl=30, show_spinner=False)
+def load_country_colors():
+    return utils.load_country_data()
+
+def format_country_option(value):
+    if value is None:
+        return "None"
+    country_id = country_catalog.resolve_country(value)
+    if not country_id:
+        return f"{value} (unmatched)"
+    return f"{country_catalog.country_name(country_id)} ({country_id})"
 
 @st.cache_data(ttl=3600)
 def get_geojson_data():
     with st.spinner("Loading map data..."):
+        local_path = os.path.join(os.path.dirname(__file__), 'world_countries_simplified.json')
+        if os.path.exists(local_path):
+            with open(local_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return add_country_display_names(data)
         local_path = os.path.join(os.path.dirname(__file__), 'world_countries.json')
         if os.path.exists(local_path):
-            with open(local_path, 'r') as f:
-                return json.load(f)
+            with open(local_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return add_country_display_names(data)
         
         import requests
         url = "https://raw.githubusercontent.com/python-visualization/folium/master/examples/data/world-countries.json"
         response = requests.get(url)
-        return response.json()
+        return add_country_display_names(response.json())
 
-def refresh_colors():
-    st.session_state.country_colors = utils.load_country_colors()
+def add_country_display_names(geojson):
+    for feature in geojson['features']:
+        properties = feature['properties']
+        country_id = country_catalog.resolve_country(properties['name'])
+        properties['display_name'] = country_catalog.country_name(country_id) if country_id else properties['name']
+    return geojson
+
+def refresh_colors(force=False):
+    if force:
+        load_country_colors.clear()
+    try:
+        colors, migration_required, issues = load_country_colors()
+        st.session_state.country_colors = colors
+        st.session_state.country_migration_required = migration_required
+        st.session_state.country_data_issues = issues
+        st.session_state.country_data_error = False
+    except Exception:
+        st.session_state.country_colors = {}
+        st.session_state.country_data_error = True
 
 if 'admin_authenticated' not in st.session_state:
     st.session_state.admin_authenticated = False
-if 'country_colors' not in st.session_state:
-    st.session_state.country_colors = utils.load_country_colors()
+refresh_colors()
 if 'selected_region' not in st.session_state:
     st.session_state.selected_region = "All Regions"
 if 'search_focus' not in st.session_state:
@@ -70,15 +100,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Handle query params for country focus from chip clicks
-query_params = st.query_params
-if 'focus' in query_params:
-    focus_country = query_params['focus']
-    if focus_country != st.session_state.get('search_focus'):
-        st.session_state.search_focus = focus_country
-        st.query_params.clear()
-        st.rerun()
-
 def render_sidebar():
     """Render sidebar content (not a fragment - allows reactivity)."""
     with st.sidebar:
@@ -99,34 +120,49 @@ def render_sidebar():
         
         if st.session_state.admin_authenticated:
             st.subheader("Admin Controls")
+            if st.session_state.country_data_error:
+                st.error("Country data is unavailable. Check the database connection and migration before editing.")
+                return
+            if st.session_state.country_migration_required:
+                st.warning("The database migration is required before country colors can be edited.")
+                for issue in st.session_state.country_data_issues:
+                    st.warning(issue)
+                return
+            custom_countries = sorted(st.session_state.country_colors, key=lambda country_id: country_catalog.country_name(country_id).casefold())
             
             tab1, tab2, tab3, tab4 = st.tabs(["🎨 Color Countries", "➕ Add Country", "➖ Remove Country", "📋 View All"])
             
             with tab1:
                 st.markdown("**Select a country and set its color**")
-                custom_countries = load_countries_list()
-                selected_country = st.selectbox("Select country:", custom_countries, key="color_country")
+                selected_country = st.selectbox("Select country:", custom_countries, format_func=format_country_option, key="color_country", index=0 if custom_countries else None)
                 selected_color_name = st.selectbox("Set color:", list(utils.COLOR_MAPPING.keys()), key="color_select")
                 
-                if st.button("Apply Color", width='stretch', key="apply_color_btn"):
+                if st.button("Apply Color", width='stretch', key="apply_color_btn", disabled=not custom_countries):
                     success, msg = utils.update_country_color(selected_country, selected_color_name)
                     if success:
-                        refresh_colors()
+                        refresh_colors(force=True)
                         st.success(msg)
                     else:
                         st.error(msg)
             
             with tab2:
                 st.markdown("**Add a new country to the list**")
-                new_country_name = st.text_input("Country Name", key="new_country_name")
+                tracked_ids = set(st.session_state.country_colors)
+                available_ids = sorted(
+                    (country_id for country_id in country_catalog.get_catalog()[0] if country_id not in tracked_ids),
+                    key=lambda country_id: country_catalog.country_name(country_id).casefold(),
+                )
+                new_country_id = st.selectbox(
+                    "Country", available_ids, index=None, placeholder="Select a country",
+                    format_func=format_country_option, key="new_country_id",
+                )
                 new_country_color = st.selectbox("Initial Color", list(utils.COLOR_MAPPING.keys()), key="new_country_color")
                 
                 if st.button("Add Country", width='stretch', key="add_country_btn"):
-                    if new_country_name.strip():
-                        success, msg = utils.add_country(new_country_name.strip(), new_country_color)
+                    if new_country_id:
+                        success, msg = utils.add_country(new_country_id, new_country_color)
                         if success:
-                            st.cache_data.clear()
-                            refresh_colors()
+                            refresh_colors(force=True)
                             st.success(msg)
                         else:
                             st.error(msg)
@@ -135,26 +171,26 @@ def render_sidebar():
             
             with tab3:
                 st.markdown("**Remove a country from the list**")
-                remove_country = st.selectbox("Select country to remove:", ["None"] + load_countries_list(), key="remove_country_select")
+                remove_country = st.selectbox("Select country to remove:", [None] + custom_countries, format_func=format_country_option, key="remove_country_select")
                 
-                if remove_country != "None":
-                    st.warning(f"You are about to remove '{remove_country}' from the list")
+                if remove_country is not None:
+                    st.warning(f"You are about to remove '{format_country_option(remove_country)}' from the list")
                     if st.button("Confirm Remove", width='stretch', key="remove_country_btn"):
                         success, msg = utils.remove_country(remove_country)
                         if success:
-                            st.cache_data.clear()
-                            refresh_colors()
+                            refresh_colors(force=True)
                             st.success(msg)
                         else:
                             st.error(msg)
             
             with tab4:
                 st.markdown("**All Countries and Colors**")
-                df = utils.get_all_countries_from_csv()
+                df = pd.DataFrame([
+                    {"Country": country_catalog.country_name(country_id), "Identifier": country_id, "Color": data["color_name"]}
+                    for country_id, data in st.session_state.country_colors.items()
+                ], columns=["Country", "Identifier", "Color"])
                 if not df.empty:
-                    df_display = df.copy()
-                    df_display.columns = ['Country', 'Color']
-                    st.dataframe(df_display, width='stretch')
+                    st.dataframe(df.sort_values("Country"), width='stretch')
                     
                     st.markdown(f"**Total: {len(df)} countries**")
                 else:
@@ -164,24 +200,8 @@ def render_sidebar():
             
             st.markdown("**Data Management**")
             
-            if st.button("Migrate CSV to Supabase", width='stretch', help="One-time migration of countries from CSV to Supabase cloud database"):
-                with st.spinner("Migrating data..."):
-                    count, success = utils.migrate_csv_to_supabase()
-                if success:
-                    refresh_colors()
-                    st.success(f"Successfully migrated {count} countries to Supabase!")
-                else:
-                    st.error("Migration failed. Check Supabase connection.")
-            
-            if st.button("Export to CSV", width='stretch'):
-                if utils.export_json_to_csv(st.session_state.country_colors):
-                    st.success("Exported to countries_export.csv")
-                else:
-                    st.error("Export failed")
-            
-            if st.button("Clear All Colors", type="primary", width='stretch'):
-                utils.save_country_colors({})
-                refresh_colors()
+            st.download_button("Download CSV", data=utils.export_colors_csv(st.session_state.country_colors),
+                               file_name="country_colors.csv", mime="text/csv", width='stretch')
 
         st.caption("Only administrators can modify the map colors. All users can view.")
 
@@ -206,7 +226,6 @@ with st.sidebar:
     
     st.session_state.selected_region = selected_region
 
-@st.cache_data(ttl=3600)
 def get_region_geojson(full_geojson, region_name):
     """Return filtered GeoJSON with only region's countries."""
     if region_name == "All Regions":
@@ -214,19 +233,43 @@ def get_region_geojson(full_geojson, region_name):
     countries = set(regions.get_countries_by_region(region_name))
     return {
         "type": "FeatureCollection",
-        "features": [f for f in full_geojson['features'] 
-                    if f['properties']['name'] in countries]
+        "features": [f for f in full_geojson['features']
+                    if country_catalog.resolve_country(f['properties']['name']) in countries]
     }
 
-@st.cache_resource(ttl=3600)
-def create_map_figure(region_geojson, country_colors, focus_country, region_name):
-    """Create and return a folium map figure - memoized per region."""
+def get_region_bounds(full_geojson, region_name):
+    """Calculate geographic bounds for a region with generous padding."""
+    if region_name == "All Regions":
+        return None
+    
+    countries = set(regions.get_countries_by_region(region_name))
+    bounds = []
+    
+    for feature in full_geojson['features']:
+        if country_catalog.resolve_country(feature['properties']['name']) in countries:
+            coords = feature['geometry']['coordinates']
+            if feature['geometry']['type'] == 'Polygon':
+                for ring in coords:
+                    bounds.extend(ring)
+            elif feature['geometry']['type'] == 'MultiPolygon':
+                for polygon in coords:
+                    for ring in polygon:
+                        bounds.extend(ring)
+    
+    if bounds:
+        lons = [c[0] for c in bounds]
+        lats = [c[1] for c in bounds]
+        return [[min(lats), min(lons)], [max(lats), max(lons)]]
+    return None
+
+def create_map_figure(region_geojson, country_colors, focus_country, region_name, full_geojson=None):
+    """Create a Folium map from the current region and session colors."""
     map_center = [20, 0]
     map_zoom = 2
 
     if focus_country:
         for feature in region_geojson['features']:
-            if feature['properties']['name'] == focus_country:
+            if country_catalog.resolve_country(feature['properties']['name']) == country_catalog.resolve_country(focus_country):
                 coords = feature['geometry']['coordinates']
                 if feature['geometry']['type'] == 'Polygon':
                     lon, lat = coords[0][0]
@@ -236,21 +279,26 @@ def create_map_figure(region_geojson, country_colors, focus_country, region_name
                 map_zoom = 5
                 break
 
-    m = folium.Map(location=map_center, zoom_start=map_zoom)
-
-    region_filter_active = region_name != "All Regions"
+    # Calculate region bounds for fit_bounds
+    region_bounds = None
+    if region_name != "All Regions" and full_geojson:
+        region_bounds = get_region_bounds(full_geojson, region_name)
     
+    if region_bounds:
+        # Use fit_bounds with generous padding (50px)
+        m = folium.Map()
+        m.fit_bounds(region_bounds, padding=(50, 50))
+    else:
+        m = folium.Map(location=map_center, zoom_start=map_zoom)
+
     def style_function(feature):
         country_name = feature["properties"]["name"]
-        is_focused = (country_name == focus_country)
+        country_id = country_catalog.resolve_country(country_name)
+        is_focused = bool(focus_country) and country_id == country_catalog.resolve_country(focus_country)
         
-        if region_filter_active:
-            # For filtered regions, all features are already in the region
-            pass
-        
-        if country_name in country_colors:
+        if country_id in country_colors:
             return {
-                'fillColor': country_colors[country_name]["color"],
+                'fillColor': country_colors[country_id]["color"],
                 'color': 'grey' if is_focused else 'black',
                 'weight': 2.5 if is_focused else 1.0,
                 'fillOpacity': 0.9 if is_focused else 0.8,
@@ -269,12 +317,11 @@ def create_map_figure(region_geojson, country_colors, focus_country, region_name
         region_geojson,
         style_function=style_function,
         highlight_function=lambda x: {'weight': 2, 'fillOpacity': 0.8},
-        tooltip=folium.GeoJsonTooltip(fields=['name'], aliases=['Country'])
+        tooltip=folium.GeoJsonTooltip(fields=['display_name'], aliases=['Country'])
     ).add_to(m)
     
     return m
 
-@st.fragment
 def map_fragment():
     geojson_data = get_geojson_data()
     selected_region = st.session_state.get('selected_region', 'All Regions')
@@ -286,19 +333,20 @@ def map_fragment():
         region_geojson,
         st.session_state.country_colors,
         st.session_state.get('search_focus'),
-        selected_region
+        selected_region,
+        full_geojson=geojson_data
     )
 
     st_folium(m, width='stretch', height=500, returned_objects=[])
 
 def render_country_chips(region_name, countries, color_name, color_hex, color_emoji):
-    """Render country names as plain text links without colored backgrounds."""
+    """Render country names as plain text without navigation."""
     if not countries:
         return
     
-    # Build HTML links without chip styling - just emoji + country name
+    # Build HTML - plain text with emoji, no navigation
     chips_html = ''.join([
-        f'<a href="?focus={country}" class="country-link">{color_emoji} {country}</a>'
+        f'<span class="country-link">{color_emoji} {country_catalog.country_name(country)}</span>'
         for country in countries
     ])
     
@@ -331,7 +379,6 @@ def render_region_section(region_name, data):
     
     st.divider()
 
-@st.fragment
 def statistics_fragment():
     st.markdown("## 🌍 Region Statistics")
     
@@ -357,6 +404,18 @@ def statistics_fragment():
         else:
             st.info("No colored countries in any region yet")
 
-# Stacked layout: Map on top, Statistics below
-map_fragment()
-statistics_fragment()
+@st.fragment(run_every=60)
+def live_content():
+    refresh_colors()
+    if st.session_state.country_data_error:
+        st.error("Country data is unavailable. Please try again later.")
+        return
+    if st.session_state.country_migration_required:
+        st.warning("The map is in read-only mode while the country database migration is pending.")
+        for issue in st.session_state.country_data_issues:
+            st.warning(issue)
+    map_fragment()
+    statistics_fragment()
+
+
+live_content()
